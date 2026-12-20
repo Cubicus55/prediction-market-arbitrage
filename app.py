@@ -12,14 +12,23 @@ st.set_page_config(
 )
 
 POLY_URL = "https://gamma-api.polymarket.com/markets"
-KALSHI_URL = "https://api.elections.kalshi.com/trade-api/v2/markets"
+
+KALSHI_BASE_URLS = [
+    "https://api.elections.kalshi.com/trade-api/v2",
+    "https://external-api.kalshi.com/trade-api/v2"
+]
+
+POLY_LIMIT = 500
+KALSHI_LIMIT = 1000
+PAGE_SIZE = 100
 
 STOPWORDS = {
     "will", "the", "be", "in", "on", "to", "of", "a", "an",
     "by", "for", "is", "it", "at", "or", "and", "before",
     "after", "who", "what", "when", "which", "this", "that",
-    "yes", "no", "market", "2026", "2027", "2028",
-    "win", "wins", "winning"
+    "yes", "no", "market", "win", "wins", "winning",
+    "does", "do", "did", "has", "have", "had", "would",
+    "could", "should", "than", "from", "with", "as"
 }
 
 
@@ -27,10 +36,10 @@ def clean_words(text):
     text = str(text or "").lower()
     words = re.findall(r"[a-z0-9]+", text)
 
-    return set(
+    return {
         w for w in words
         if len(w) > 2 and w not in STOPWORDS
-    )
+    }
 
 
 def similarity(a, b):
@@ -42,8 +51,6 @@ def similarity(a, b):
 
     shared = wa & wb
 
-    # Najmanje dvije zajedničke značajne riječi.
-    # Jedno prezime ili ime nije dovoljno.
     if len(shared) < 2:
         return 0
 
@@ -58,48 +65,121 @@ def similarity(a, b):
     return 0.7 * overlap + 0.3 * sequence
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=120)
 def get_polymarket():
-    response = requests.get(
-        POLY_URL,
-        params={
-            "active": "true",
-            "closed": "false",
-            "order": "volumeNum",
-            "ascending": "false",
-            "limit": 200
-        },
-        timeout=30
-    )
+    markets = []
 
-    response.raise_for_status()
-    data = response.json()
+    for offset in range(0, POLY_LIMIT, PAGE_SIZE):
+        response = requests.get(
+            POLY_URL,
+            params={
+                "active": "true",
+                "closed": "false",
+                "archived": "false",
+                "order": "volumeNum",
+                "ascending": "false",
+                "limit": PAGE_SIZE,
+                "offset": offset
+            },
+            timeout=30
+        )
+
+        response.raise_for_status()
+        batch = response.json()
+
+        if not batch:
+            break
+
+        markets.extend(batch)
+
+        if len(batch) < PAGE_SIZE:
+            break
 
     return [
-        m for m in data
+        m for m in markets
         if m.get("active") and not m.get("closed")
-    ]
+    ][:POLY_LIMIT]
 
 
-@st.cache_data(ttl=60)
-def get_kalshi():
-    response = requests.get(
-        KALSHI_URL,
-        params={
+def fetch_kalshi_from_host(base_url):
+    markets = []
+    cursor = None
+    seen_cursors = set()
+
+    while len(markets) < KALSHI_LIMIT:
+        params = {
             "status": "open",
-            "limit": 200
-        },
-        timeout=30
+            "limit": min(PAGE_SIZE, KALSHI_LIMIT - len(markets))
+        }
+
+        if cursor:
+            params["cursor"] = cursor
+
+        response = requests.get(
+            f"{base_url}/markets",
+            params=params,
+            timeout=25
+        )
+
+        response.raise_for_status()
+        data = response.json()
+
+        batch = data.get("markets", [])
+        markets.extend(batch)
+
+        next_cursor = data.get("cursor")
+
+        if not batch or not next_cursor:
+            break
+
+        if next_cursor in seen_cursors:
+            break
+
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    # Uklanjanje eventualnih duplikata
+    unique = {}
+    for market in markets:
+        ticker = market.get("ticker")
+        if ticker:
+            unique[ticker] = market
+
+    return list(unique.values())[:KALSHI_LIMIT]
+
+
+@st.cache_data(ttl=120)
+def get_kalshi():
+    errors = []
+
+    for base_url in KALSHI_BASE_URLS:
+        try:
+            return fetch_kalshi_from_host(base_url)
+        except requests.RequestException as e:
+            errors.append(f"{base_url}: {str(e)}")
+
+    raise RuntimeError(
+        "Nije moguće dohvatiti Kalshi podatke.\n"
+        + "\n".join(errors)
     )
-
-    response.raise_for_status()
-    data = response.json()
-
-    return data.get("markets", [])
 
 
 def find_matches(poly, kalshi, threshold):
     results = []
+    evaluated = 0
+
+    # Indeks riječi za brže pronalaženje kandidata
+    word_index = {}
+
+    kalshi_words = []
+
+    for i, market in enumerate(kalshi):
+        title = market.get("title", "")
+        words = clean_words(title)
+        kalshi_words.append(words)
+
+        for word in words:
+            word_index.setdefault(word, set()).add(i)
 
     for p in poly:
         p_title = p.get("question", "")
@@ -107,13 +187,32 @@ def find_matches(poly, kalshi, threshold):
         if not p_title:
             continue
 
+        p_words = clean_words(p_title)
+
+        if not p_words:
+            continue
+
+        # Kandidati moraju dijeliti barem dvije značajne riječi
+        candidate_counts = {}
+
+        for word in p_words:
+            for index in word_index.get(word, set()):
+                candidate_counts[index] = (
+                    candidate_counts.get(index, 0) + 1
+                )
+
+        candidates = [
+            i for i, count in candidate_counts.items()
+            if count >= 2
+        ]
+
         best = []
 
-        for k in kalshi:
+        for i in candidates:
+            k = kalshi[i]
             k_title = k.get("title", "")
 
-            if not k_title:
-                continue
+            evaluated += 1
 
             score = similarity(p_title, k_title)
 
@@ -125,25 +224,29 @@ def find_matches(poly, kalshi, threshold):
             reverse=True
         )
 
-        for score, k in best[:2]:
+        for score, k in best[:3]:
             results.append({
-                "Sličnost": round(score * 100, 1),
-                "Polymarket": p_title,
-                "Kalshi": k.get("title", ""),
+                "Sličnost (%)": round(score * 100, 1),
+                "Polymarket pitanje": p_title,
+                "Kalshi pitanje": k.get("title", ""),
                 "Kalshi ticker": k.get("ticker", ""),
-                "Polymarket URL": (
+                "Polymarket link": (
                     "https://polymarket.com/event/"
                     + str(p.get("slug", ""))
                 )
             })
 
     results.sort(
-        key=lambda x: x["Sličnost"],
+        key=lambda x: x["Sličnost (%)"],
         reverse=True
     )
 
-    return results
+    return results, evaluated
 
+
+# -------------------------
+# SUČELJE
+# -------------------------
 
 st.title("📊 Polymarket × Kalshi Arbitrage Scanner")
 
@@ -153,10 +256,9 @@ st.caption(
 )
 
 st.info(
-    "Ova verzija pronalazi potencijalno povezana tržišta "
-    "usporedbom njihovih naslova. Uparivanje nije dokaz "
-    "da tržišta imaju identična pravila ili da postoji "
-    "izvršiva arbitraža."
+    "Scanner pronalazi potencijalno povezana tržišta. "
+    "Sličnost naslova nije dokaz identičnih pravila "
+    "ili izvršive arbitraže."
 )
 
 with st.sidebar:
@@ -174,12 +276,15 @@ with st.sidebar:
         "Niži prag prikazuje više mogućih parova."
     )
 
+    st.caption("Maksimalni uzorak:")
+    st.write("500 Polymarket tržišta")
+    st.write("1.000 Kalshi tržišta")
+
 
 if st.button("🔄 Pokreni skeniranje", type="primary"):
-    st.cache_data.clear()
 
     try:
-        with st.spinner("Učitavam tržišta..."):
+        with st.spinner("Učitavam Polymarket i Kalshi tržišta..."):
             poly = get_polymarket()
             kalshi = get_kalshi()
 
@@ -188,10 +293,23 @@ if st.button("🔄 Pokreni skeniranje", type="primary"):
             f"{len(kalshi)} Kalshi tržišta."
         )
 
-        matches = find_matches(
-            poly,
-            kalshi,
-            threshold
+        with st.spinner("Uspoređujem tržišta..."):
+            matches, evaluated = find_matches(
+                poly,
+                kalshi,
+                threshold
+            )
+
+        total_combinations = len(poly) * len(kalshi)
+
+        col1, col2, col3 = st.columns(3)
+
+        col1.metric("Polymarket", len(poly))
+        col2.metric("Kalshi", len(kalshi))
+        col3.metric("Moguće kombinacije", total_combinations)
+
+        st.caption(
+            f"Detaljno ocijenjenih kandidata: {evaluated}"
         )
 
         st.subheader("Potencijalno povezani parovi")
@@ -209,16 +327,16 @@ if st.button("🔄 Pokreni skeniranje", type="primary"):
                 use_container_width=True,
                 hide_index=True,
                 column_config={
-                    "Polymarket URL": st.column_config.LinkColumn(
+                    "Polymarket link": st.column_config.LinkColumn(
                         "Polymarket link"
                     )
                 }
             )
 
             st.warning(
-                "Prije bilo kakvog zaključka o arbitraži "
-                "provjeri podudaraju li se ishodi, rokovi "
-                "i pravila razrješenja."
+                "Ručno provjeri pravila razrješenja, rokove, "
+                "ishode, likvidnost i cijene prije zaključka "
+                "da postoji arbitraža."
             )
 
         else:
@@ -228,14 +346,10 @@ if st.button("🔄 Pokreni skeniranje", type="primary"):
             )
 
     except requests.RequestException as e:
-        st.error(
-            f"Greška pri dohvaćanju podataka: {e}"
-        )
+        st.error(f"Greška pri dohvaćanju podataka: {e}")
 
     except Exception as e:
-        st.error(
-            f"Neočekivana greška: {e}"
-        )
+        st.error(f"Greška: {e}")
 
 else:
     st.write(

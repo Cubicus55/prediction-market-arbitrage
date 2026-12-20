@@ -1,263 +1,193 @@
 
-import os
-import streamlit as st
+import re
+import difflib
+import requests
 import pandas as pd
-import synpath
+import streamlit as st
 
 st.set_page_config(
-    page_title="Prediction Market Arbitrage Scanner",
+    page_title="Moj Arbitrage Scanner",
     page_icon="📊",
     layout="wide"
 )
 
+POLY_URL = "https://gamma-api.polymarket.com/markets"
+KALSHI_URL = "https://external-api.kalshi.com/trade-api/v2/markets"
+
+STOPWORDS = {
+    "will", "the", "be", "in", "on", "to", "of", "a", "an",
+    "by", "for", "is", "it", "at", "or", "and", "before",
+    "after", "who", "what", "when", "which", "this", "that",
+    "yes", "no", "market", "2026", "2027", "2028"
+}
+
+def clean_words(text):
+    text = str(text or "").lower()
+    words = re.findall(r"[a-z0-9]+", text)
+    return set(w for w in words if len(w) > 2 and w not in STOPWORDS)
+
+def similarity(a, b):
+    wa = clean_words(a)
+    wb = clean_words(b)
+
+    if not wa or not wb:
+        return 0
+
+    overlap = len(wa & wb) / len(wa | wb)
+    sequence = difflib.SequenceMatcher(
+        None, str(a).lower(), str(b).lower()
+    ).ratio()
+
+    return 0.7 * overlap + 0.3 * sequence
+
+@st.cache_data(ttl=60)
+def get_polymarket():
+    response = requests.get(
+        POLY_URL,
+        params={
+            "active": "true",
+            "closed": "false",
+            "order": "volumeNum",
+            "ascending": "false",
+            "limit": 200
+        },
+        timeout=30
+    )
+    response.raise_for_status()
+    data = response.json()
+
+    return [
+        m for m in data
+        if m.get("active") and not m.get("closed")
+    ]
+
+@st.cache_data(ttl=60)
+def get_kalshi():
+    response = requests.get(
+        KALSHI_URL,
+        params={"status": "open", "limit": 200},
+        timeout=30
+    )
+    response.raise_for_status()
+    data = response.json()
+    return data.get("markets", [])
+
+def find_matches(poly, kalshi, threshold):
+    results = []
+
+    for p in poly:
+        p_title = p.get("question", "")
+
+        if not p_title:
+            continue
+
+        best = []
+
+        for k in kalshi:
+            k_title = k.get("title", "")
+            if not k_title:
+                continue
+
+            score = similarity(p_title, k_title)
+
+            if score >= threshold:
+                best.append((score, k))
+
+        best.sort(key=lambda x: x[0], reverse=True)
+
+        for score, k in best[:2]:
+            results.append({
+                "Sličnost": round(score * 100, 1),
+                "Polymarket": p_title,
+                "Kalshi": k.get("title", ""),
+                "Kalshi ticker": k.get("ticker", ""),
+                "Polymarket URL": (
+                    "https://polymarket.com/event/" +
+                    str(p.get("slug", ""))
+                )
+            })
+
+    results.sort(
+        key=lambda x: x["Sličnost"],
+        reverse=True
+    )
+
+    return results
+
 st.title("📊 Polymarket × Kalshi Arbitrage Scanner")
-st.caption("Live market data · Cross-venue matching · Read-only")
+
+st.caption(
+    "Javni podaci · Automatsko pronalaženje sličnih tržišta · "
+    "Read-only"
+)
 
 st.info(
-    "Ovo je istraživački alat. Ne izvršava naloge i ne pristupa "
-    "tvojim sredstvima. Prikazane prilike nisu jamstvo zarade."
+    "Ovo je prva verzija: pronalazi potencijalno povezana tržišta. "
+    "Sličnost naslova nije dokaz da tržišta imaju identična pravila "
+    "ili da postoji izvršiva arbitraža."
 )
 
 with st.sidebar:
     st.header("Postavke")
-    api_key = st.text_input(
-        "Synpath API key",
-        type="password",
-        help="Ključ se koristi samo za Synpath matching API."
-    )
-    market_limit = st.slider(
-        "Broj Kalshi tržišta za pregled",
-        min_value=5,
-        max_value=50,
-        value=15,
+    threshold = st.slider(
+        "Minimalna sličnost",
+        min_value=10,
+        max_value=90,
+        value=35,
         step=5
-    )
-    min_edge = st.number_input(
-        "Minimalna neto marža (%)",
-        min_value=0.0,
-        max_value=50.0,
-        value=1.0,
-        step=0.5
-    )
+    ) / 100
 
-def get_value(obj, name, default=None):
-    if isinstance(obj, dict):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
+    st.caption("Niži prag prikazuje više mogućih parova.")
 
-def get_ask(market, side):
-    outcome = get_value(market, side)
-    quote = get_value(outcome, "quote")
-    return get_value(quote, "ask"), get_value(quote, "ask_size")
+if st.button("🔄 Pokreni skeniranje", type="primary"):
+    st.cache_data.clear()
 
-def get_fee(client, market_id, price):
     try:
-        schedule = client.fetch_fee_schedule(market_id)
-        if schedule is None:
-            return None
-        result = schedule.estimate(
-            price=float(price),
-            contracts=1,
-            taker=True
-        )
-        return float(result) if result is not None else None
-    except Exception:
-        return None
+        with st.spinner("Učitavam tržišta..."):
+            poly = get_polymarket()
+            kalshi = get_kalshi()
 
-def scan_markets(key, limit):
-    os.environ["SYNPATH_API_KEY"] = key
-    client = synpath.Client()
-
-    markets = client.fetch_markets(
-        venue="kalshi",
-        limit=limit,
-        sort="volume"
-    )
-
-    opportunities = []
-    matched_count = 0
-
-    progress = st.progress(0)
-    status = st.empty()
-
-    for i, market in enumerate(markets):
-        status.write(
-            f"Pregledavam {i + 1}/{len(markets)}: {market.title[:65]}"
+        st.success(
+            f"Učitano: {len(poly)} Polymarket i "
+            f"{len(kalshi)} Kalshi tržišta."
         )
 
-        try:
-            result = synpath.match_market(market.id)
-            matched = get_value(result, "matched")
+        matches = find_matches(poly, kalshi, threshold)
 
-            if not matched:
-                progress.progress((i + 1) / len(markets))
-                continue
+        st.subheader("Potencijalno povezani parovi")
 
-            matched_count += 1
-            poly_id = get_value(matched, "id")
-            side_map = get_value(matched, "side_map", {})
+        if matches:
+            df = pd.DataFrame(matches)
+            st.metric("Pronađeni parovi", len(df))
 
-            poly = client.fetch_market(poly_id)
-
-            if not market.active or not poly.active:
-                progress.progress((i + 1) / len(markets))
-                continue
-
-            mapping_yes = get_value(side_map, "yes", "yes")
-            mapping_no = get_value(side_map, "no", "no")
-
-            # Provjera obje moguće kombinacije.
-            combinations = [
-                ("YES", "no" if mapping_yes == "yes" else "yes",
-                 "Kalshi", "Polymarket"),
-                ("NO", "no" if mapping_no == "yes" else "yes",
-                 "Kalshi", "Polymarket")
-            ]
-
-            for k_side, p_side, _, _ in combinations:
-                k_price, k_size = get_ask(market, k_side.lower())
-                p_price, p_size = get_ask(poly, p_side)
-
-                if k_price is None or p_price is None:
-                    continue
-
-                total_cost = float(k_price) + float(p_price)
-                gross_profit = 1.0 - total_cost
-
-                k_fee = get_fee(client, market.id, k_price)
-                p_fee = get_fee(client, poly.id, p_price)
-
-                fees_known = k_fee is not None and p_fee is not None
-
-                if fees_known:
-                    net_profit = gross_profit - k_fee - p_fee
-                    net_edge = net_profit * 100
-                else:
-                    net_profit = None
-                    net_edge = None
-
-                sizes = [
-                    float(x) for x in [k_size, p_size]
-                    if x is not None
-                ]
-                available = min(sizes) if len(sizes) == 2 else None
-
-                opportunities.append({
-                    "Tržište": market.title,
-                    "Kalshi kupnja": k_side,
-                    "Kalshi cijena": round(float(k_price), 4),
-                    "Polymarket kupnja": p_side.upper(),
-                    "Polymarket cijena": round(float(p_price), 4),
-                    "Ukupni trošak": round(total_cost, 4),
-                    "Bruto marža %": round(gross_profit * 100, 2),
-                    "Neto marža %": round(net_edge, 2)
-                        if net_edge is not None else None,
-                    "Neto profit / par": round(net_profit, 4)
-                        if net_profit is not None else None,
-                    "Likvidnost (ugovori)": available,
-                    "Naknade poznate": fees_known,
-                    "Kalshi URL": market.url,
-                    "Polymarket URL": poly.url
-                })
-
-        except Exception:
-            pass
-
-        progress.progress((i + 1) / len(markets))
-
-    progress.empty()
-    status.empty()
-
-    return opportunities, matched_count
-
-st.subheader("Arbitražne prilike")
-
-if st.button("🔍 Pokreni skeniranje", type="primary"):
-    if not api_key:
-        st.warning("Prvo unesi Synpath API ključ u lijevom izborniku.")
-    else:
-        try:
-            with st.spinner("Dohvaćam podatke i uspoređujem tržišta..."):
-                opportunities, matched = scan_markets(
-                    api_key, market_limit
-                )
-
-            st.session_state["opportunities"] = opportunities
-            st.session_state["matched"] = matched
-
-        except Exception as e:
-            st.error(f"Greška pri skeniranju: {str(e)}")
-
-if "opportunities" in st.session_state:
-    data = st.session_state["opportunities"]
-
-    st.metric("Uspješno uparena tržišta", st.session_state["matched"])
-    st.metric("Pronađene kombinacije", len(data))
-
-    if data:
-        df = pd.DataFrame(data)
-
-        valid = df[
-            (df["Neto marža %"].notna()) &
-            (df["Neto marža %"] >= min_edge)
-        ].copy()
-
-        valid = valid.sort_values(
-            "Neto marža %",
-            ascending=False
-        )
-
-        st.subheader("Rezultati")
-
-        if len(valid):
-            st.success(f"Pronađeno prilika iznad praga: {len(valid)}")
             st.dataframe(
-                valid.drop(columns=["Kalshi URL", "Polymarket URL"]),
+                df,
                 use_container_width=True,
-                hide_index=True
+                hide_index=True,
+                column_config={
+                    "Polymarket URL": st.column_config.LinkColumn(
+                        "Polymarket link"
+                    )
+                }
             )
 
-            st.subheader("Detalji tržišta")
-
-            for _, row in valid.iterrows():
-                with st.expander(row["Tržište"]):
-                    st.write(
-                        f"Kalshi: kupnja {row['Kalshi kupnja']} "
-                        f"po {row['Kalshi cijena']:.3f}"
-                    )
-                    st.write(
-                        f"Polymarket: kupnja {row['Polymarket kupnja']} "
-                        f"po {row['Polymarket cijena']:.3f}"
-                    )
-                    st.write(
-                        f"Ukupni trošak: ${row['Ukupni trošak']:.4f}"
-                    )
-                    st.write(
-                        f"Neto profit po paru: "
-                        f"{row['Neto profit / par']}"
-                    )
-                    st.markdown(
-                        f"[Otvori Kalshi]({row['Kalshi URL']})"
-                    )
-                    st.markdown(
-                        f"[Otvori Polymarket]({row['Polymarket URL']})"
-                    )
+            st.warning(
+                "Prije bilo kakvog zaključka o arbitraži provjeri "
+                "da se podudaraju ishod, rok i pravila razrješenja."
+            )
         else:
             st.warning(
-                "Nema potvrđenih prilika iznad odabranog praga. "
-                "To ne znači da arbitraža ne postoji."
+                "Nema parova iznad odabranog praga. "
+                "Pokušaj smanjiti minimalnu sličnost."
             )
 
-        st.caption(
-            "Važno: ovo je početna verzija. Koristi najbolje prikazane "
-            "ask cijene, ne simulira izvršenje cijele količine kroz "
-            "dubinu order booka. Neto izračun je dostupan samo kada "
-            "Synpath vrati procjenu naknada za obje platforme. "
-            "Uvijek provjeri pravila isplate i stvarnu izvršivost."
-        )
+    except requests.RequestException as e:
+        st.error(f"Greška pri dohvaćanju podataka: {e}")
+    except Exception as e:
+        st.error(f"Neočekivana greška: {e}")
 
-    else:
-        st.warning("Nisu pronađene odgovarajuće kombinacije.")
-
-st.divider()
-st.caption("Moj osobni istraživački alat · Powered by Synpath")
+else:
+    st.write(
+        "Pritisni **Pokreni skeniranje** za dohvat aktualnih "
+        "javnih tržišta."
+    )

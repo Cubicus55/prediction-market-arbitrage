@@ -12,7 +12,7 @@ st.set_page_config(
 )
 
 POLY_URL = "https://gamma-api.polymarket.com/markets"
-KALSHI_URL = "https://external-api.kalshi.com/trade-api/v2/markets"
+KALSHI_URL = "https://api.elections.kalshi.com/trade-api/v2/markets""
 
 STOPWORDS = {
     "will", "the", "be", "in", "on", "to", "of", "a", "an",

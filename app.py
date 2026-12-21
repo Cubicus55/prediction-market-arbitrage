@@ -126,9 +126,10 @@ def get_kalshi():
 
     response = requests.get(
         KALSHI_URL,
-        params={
-            "status": "open",
-            "limit": KALSHI_LIMIT
+       params={
+              "status": "open",
+              "limit": KALSHI_LIMIT,
+              "mve_filter": "exclude"
         },
         timeout=40
     )

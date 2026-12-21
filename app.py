@@ -31,7 +31,7 @@ STOPWORDS = {
     "after", "who", "what", "when", "which", "this", "that",
     "yes", "no", "market", "does", "do", "did", "has",
     "have", "had", "would", "could", "should", "than",
-    "from", "with", "as"
+    "from", "with", "as", "win", "wins", "winning"
 }
 
 
@@ -40,6 +40,7 @@ STOPWORDS = {
 # --------------------------------
 
 def clean_words(text):
+
     text = str(text or "").lower()
     words = re.findall(r"[a-z0-9]+", text)
 
@@ -50,6 +51,7 @@ def clean_words(text):
 
 
 def similarity(a, b):
+
     words_a = clean_words(a)
     words_b = clean_words(b)
 
@@ -58,7 +60,6 @@ def similarity(a, b):
 
     shared = words_a & words_b
 
-    # Najmanje dvije zajedničke značajne riječi
     if len(shared) < 2:
         return 0
 
@@ -138,10 +139,10 @@ def get_kalshi():
 
     markets = data.get("markets", [])
 
-    # Uklanjanje duplikata
     unique = {}
 
     for market in markets:
+
         ticker = market.get("ticker")
 
         if ticker:
@@ -158,18 +159,39 @@ def find_matches(poly, kalshi, threshold):
 
     results = []
     evaluated = 0
+    excluded_crosscategory = 0
+
+    # Izbacujemo CROSSCATEGORY tržišta
+    filtered_kalshi = []
+
+    for market in kalshi:
+
+        ticker = str(
+            market.get("ticker", "")
+        ).upper()
+
+        if "CROSSCATEGORY" in ticker:
+
+            excluded_crosscategory += 1
+            continue
+
+        filtered_kalshi.append(market)
 
     # Indeks riječi za bržu pretragu
     word_index = {}
 
-    for i, market in enumerate(kalshi):
+    for i, market in enumerate(filtered_kalshi):
 
         title = market.get("title", "")
         words = clean_words(title)
 
         for word in words:
-            word_index.setdefault(word, set()).add(i)
 
+            word_index.setdefault(
+                word, set()
+            ).add(i)
+
+    # Usporedba tržišta
     for p in poly:
 
         p_title = p.get("question", "")
@@ -182,7 +204,6 @@ def find_matches(poly, kalshi, threshold):
         if not p_words:
             continue
 
-        # Kandidati moraju dijeliti barem dvije riječi
         candidate_counts = {}
 
         for word in p_words:
@@ -203,33 +224,51 @@ def find_matches(poly, kalshi, threshold):
 
         for index in candidates:
 
-            market = kalshi[index]
+            market = filtered_kalshi[index]
             k_title = market.get("title", "")
 
             evaluated += 1
 
-            score = similarity(p_title, k_title)
+            score = similarity(
+                p_title,
+                k_title
+            )
 
             if score >= threshold:
-                best.append((score, market))
+
+                best.append(
+                    (score, market)
+                )
 
         best.sort(
             key=lambda item: item[0],
             reverse=True
         )
 
-        # Prikazujemo najviše tri kandidata po Polymarket pitanju
+        # Najviše tri rezultata po pitanju
         for score, market in best[:3]:
 
             slug = p.get("slug", "")
 
             results.append({
-                "Sličnost (%)": round(score * 100, 1),
+
+                "Sličnost (%)": round(
+                    score * 100, 1
+                ),
+
                 "Polymarket pitanje": p_title,
-                "Kalshi pitanje": market.get("title", ""),
-                "Kalshi ticker": market.get("ticker", ""),
+
+                "Kalshi pitanje": market.get(
+                    "title", ""
+                ),
+
+                "Kalshi ticker": market.get(
+                    "ticker", ""
+                ),
+
                 "Polymarket link": (
-                    "https://polymarket.com/event/" + str(slug)
+                    "https://polymarket.com/event/"
+                    + str(slug)
                 )
             })
 
@@ -238,24 +277,30 @@ def find_matches(poly, kalshi, threshold):
         reverse=True
     )
 
-    return results, evaluated
+    return (
+        results,
+        evaluated,
+        excluded_crosscategory
+    )
 
 
 # --------------------------------
 # SUČELJE
 # --------------------------------
 
-st.title("📊 Polymarket × Kalshi Arbitrage Scanner")
+st.title(
+    "📊 Polymarket × Kalshi Arbitrage Scanner"
+)
 
 st.caption(
-    "Javni podaci · Automatsko pronalaženje sličnih tržišta · "
-    "Read-only"
+    "Javni podaci · Automatsko pronalaženje "
+    "sličnih tržišta · Read-only"
 )
 
 st.info(
     "Scanner pronalazi potencijalno povezana tržišta. "
-    "Sličnost naslova nije dokaz da tržišta imaju identična "
-    "pravila ili da postoji izvršiva arbitraža."
+    "Sličnost naslova nije dokaz identičnih pravila "
+    "ili izvršive arbitraže."
 )
 
 with st.sidebar:
@@ -266,7 +311,7 @@ with st.sidebar:
         "Minimalna sličnost",
         min_value=10,
         max_value=90,
-        value=35,
+        value=25,
         step=5
     ) / 100
 
@@ -286,11 +331,16 @@ with st.sidebar:
 # POKRETANJE SKENERA
 # --------------------------------
 
-if st.button("🔄 Pokreni skeniranje", type="primary"):
+if st.button(
+    "🔄 Pokreni skeniranje",
+    type="primary"
+):
 
     try:
 
-        with st.spinner("Učitavam tržišta..."):
+        with st.spinner(
+            "Učitavam Polymarket i Kalshi tržišta..."
+        ):
 
             poly = get_polymarket()
             kalshi = get_kalshi()
@@ -300,9 +350,15 @@ if st.button("🔄 Pokreni skeniranje", type="primary"):
             f"{len(kalshi)} Kalshi tržišta."
         )
 
-        with st.spinner("Uspoređujem tržišta..."):
+        with st.spinner(
+            "Uspoređujem tržišta..."
+        ):
 
-            matches, evaluated = find_matches(
+            (
+                matches,
+                evaluated,
+                excluded_crosscategory
+            ) = find_matches(
                 poly,
                 kalshi,
                 threshold
@@ -312,15 +368,36 @@ if st.button("🔄 Pokreni skeniranje", type="primary"):
 
         col1, col2, col3 = st.columns(3)
 
-        col1.metric("Polymarket", len(poly))
-        col2.metric("Kalshi", len(kalshi))
-        col3.metric("Moguće kombinacije", total)
-
-        st.caption(
-            f"Detaljno ocijenjenih kandidata: {evaluated}"
+        col1.metric(
+            "Polymarket",
+            len(poly)
         )
 
-        st.subheader("Potencijalno povezani parovi")
+        col2.metric(
+            "Kalshi",
+            len(kalshi)
+        )
+
+        col3.metric(
+            "Moguće kombinacije",
+            total
+        )
+
+        col4, col5 = st.columns(2)
+
+        col4.metric(
+            "Analizirani kandidati",
+            evaluated
+        )
+
+        col5.metric(
+            "Izbačeni CROSSCATEGORY",
+            excluded_crosscategory
+        )
+
+        st.subheader(
+            "Potencijalno povezani parovi"
+        )
 
         if matches:
 
@@ -336,23 +413,26 @@ if st.button("🔄 Pokreni skeniranje", type="primary"):
                 use_container_width=True,
                 hide_index=True,
                 column_config={
-                    "Polymarket link": st.column_config.LinkColumn(
+
+                    "Polymarket link":
+                    st.column_config.LinkColumn(
                         "Polymarket link"
                     )
                 }
             )
 
             st.warning(
-                "Ručno provjeri pravila razrješenja, rokove, "
-                "ishode, likvidnost i cijene. Ovaj rezultat "
-                "nije potvrđena arbitraža."
+                "Rezultati su samo kandidati. "
+                "Ručno provjeri kategoriju, sudionike, "
+                "rokove, ishode, pravila razrješenja, "
+                "likvidnost i cijene."
             )
 
         else:
 
             st.warning(
                 "Nema parova iznad odabranog praga. "
-                "Možeš pokušati smanjiti minimalnu sličnost."
+                "Pokušaj smanjiti minimalnu sličnost."
             )
 
     except requests.HTTPError as e:
@@ -366,9 +446,9 @@ if st.button("🔄 Pokreni skeniranje", type="primary"):
         if status == 429:
 
             st.error(
-                "Kalshi je ponovno vratio HTTP 429 "
-                "(Too Many Requests). Zaustavili smo "
-                "dohvat bez dodatnog ponavljanja zahtjeva."
+                "Kalshi je vratio HTTP 429 "
+                "(Too Many Requests). "
+                "Dohvat je zaustavljen bez dodatnih pokušaja."
             )
 
         else:

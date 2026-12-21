@@ -130,44 +130,34 @@ def request_games(url, params):
     return data.get("response", [])
 
 
+
 @st.cache_data(ttl=7200)
 def load_all_matches():
     now = datetime.now(ZoneInfo(TIMEZONE))
-    start = now.date() - timedelta(days=7)
-    end = now.date()
+
+    # Besplatni plan trenutno dopušta samo jučer,
+    # danas i sutra. Za naš pregled koristimo jučer i danas.
+    dates = [
+        now.date() - timedelta(days=1),
+        now.date()
+    ]
 
     results = []
     errors = []
 
     for sport, config in SPORTS.items():
         try:
-            if sport == "Nogomet":
-                # Nogomet podržava dohvat cijelog razdoblja
-                records = request_games(
+            records = []
+
+            for current_date in dates:
+                daily = request_games(
                     config["url"],
                     {
-                        "from": start.isoformat(),
-                        "to": end.isoformat(),
+                        "date": current_date.isoformat(),
                         "timezone": TIMEZONE
                     }
                 )
-            else:
-                # Ostali API-ji dohvaćaju podatke po danu
-                records = []
-
-                current_date = start
-
-                while current_date <= end:
-                    daily = request_games(
-                        config["url"],
-                        {
-                            "date": current_date.isoformat(),
-                            "timezone": TIMEZONE
-                        }
-                    )
-
-                    records.extend(daily)
-                    current_date += timedelta(days=1)
+                records.extend(daily)
 
             for record in records:
                 match = normalize_match(
@@ -180,17 +170,14 @@ def load_all_matches():
         except Exception as e:
             errors.append(f"{sport}: {str(e)}")
 
-    # Uklanjanje duplikata
     unique = {}
 
     for match in results:
-        key = (
-            match["Sport"],
-            match["ID utakmice"]
-        )
+        key = (match["Sport"], match["ID utakmice"])
         unique[key] = match
 
     return list(unique.values()), errors
+
 
 
 # -------------------------

@@ -1,478 +1,335 @@
 
-import re
-import difflib
+import streamlit as st
 import requests
 import pandas as pd
-import streamlit as st
-
-# --------------------------------
-# POSTAVKE
-# --------------------------------
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 st.set_page_config(
-    page_title="Moj Arbitrage Scanner",
-    page_icon="📊",
+    page_title="Moj Delayed Games Scanner",
+    page_icon="🏟️",
     layout="wide"
 )
 
-POLY_URL = "https://gamma-api.polymarket.com/markets"
+API_KEY = st.secrets.get("API_SPORTS_KEY", "")
 
-KALSHI_URL = (
-    "https://external-api.kalshi.com/trade-api/v2/markets"
-)
+HEADERS = {"x-apisports-key": API_KEY}
+TIMEZONE = "Europe/Zagreb"
 
-POLY_LIMIT = 500
-KALSHI_LIMIT = 1000
-PAGE_SIZE = 100
-
-STOPWORDS = {
-    "will", "the", "be", "in", "on", "to", "of", "a", "an",
-    "by", "for", "is", "it", "at", "or", "and", "before",
-    "after", "who", "what", "when", "which", "this", "that",
-    "yes", "no", "market", "does", "do", "did", "has",
-    "have", "had", "would", "could", "should", "than",
-    "from", "with", "as", "win", "wins", "winning"
+SPORTS = {
+    "Nogomet": {
+        "url": "https://v3.football.api-sports.io/fixtures",
+        "type": "football",
+        "statuses": {
+            "PST": "Odgođeno",
+            "CANC": "Otkazano",
+            "SUSP": "Suspendirano",
+            "INT": "Prekinuto",
+            "ABD": "Napušteno"
+        }
+    },
+    "Košarka": {
+        "url": "https://v1.basketball.api-sports.io/games",
+        "type": "games",
+        "statuses": {
+            "POST": "Odgođeno",
+            "CANC": "Otkazano",
+            "SUSP": "Suspendirano",
+            "ABD": "Napušteno"
+        }
+    },
+    "Hokej": {
+        "url": "https://v1.hockey.api-sports.io/games",
+        "type": "games",
+        "statuses": {
+            "POST": "Odgođeno",
+            "CANC": "Otkazano",
+            "INTR": "Prekinuto",
+            "ABD": "Napušteno"
+        }
+    },
+    "NFL": {
+        "url": "https://v1.american-football.api-sports.io/games",
+        "type": "games",
+        "statuses": {
+            "PST": "Odgođeno",
+            "CANC": "Otkazano"
+        }
+    }
 }
 
 
-# --------------------------------
-# OBRADA NASLOVA
-# --------------------------------
+def get_nested_name(data, key):
+    value = data.get(key, {})
+    if isinstance(value, dict):
+        return value.get("name", "")
+    return str(value or "")
 
-def clean_words(text):
 
-    text = str(text or "").lower()
-    words = re.findall(r"[a-z0-9]+", text)
+def normalize_match(record, sport, config):
+    if config["type"] == "football":
+        event = record.get("fixture", {})
+    else:
+        event = record.get("game", {})
+
+    teams = record.get("teams", {})
+    league = record.get("league", {})
+    status = event.get("status", {})
+
+    if not isinstance(status, dict):
+        status = {}
+
+    status_code = str(status.get("short", "")).upper()
+
+    home = get_nested_name(teams, "home")
+    away = get_nested_name(teams, "away")
+
+    if not home or not away:
+        return None
+
+    if status_code not in config["statuses"]:
+        return None
+
+    event_date = (
+        event.get("date")
+        or event.get("timestamp")
+        or ""
+    )
+
+    if isinstance(event_date, (int, float)):
+        event_date = datetime.fromtimestamp(
+            event_date, ZoneInfo("UTC")
+        ).isoformat()
 
     return {
-        word for word in words
-        if len(word) > 2 and word not in STOPWORDS
+        "Sport": sport,
+        "Utakmica": f"{home} – {away}",
+        "Natjecanje": league.get("name", ""),
+        "Status": config["statuses"][status_code],
+        "Kod statusa": status_code,
+        "Termin": str(event_date),
+        "ID utakmice": str(event.get("id", "")),
+        "Izvor": "API-Sports"
     }
 
 
-def similarity(a, b):
-
-    words_a = clean_words(a)
-    words_b = clean_words(b)
-
-    if not words_a or not words_b:
-        return 0
-
-    shared = words_a & words_b
-
-    if len(shared) < 2:
-        return 0
-
-    overlap = len(shared) / len(words_a | words_b)
-
-    sequence = difflib.SequenceMatcher(
-        None,
-        str(a).lower(),
-        str(b).lower()
-    ).ratio()
-
-    return 0.7 * overlap + 0.3 * sequence
-
-
-# --------------------------------
-# POLYMARKET PODACI
-# --------------------------------
-
-@st.cache_data(ttl=120)
-def get_polymarket():
-
-    markets = []
-
-    for offset in range(0, POLY_LIMIT, PAGE_SIZE):
-
-        response = requests.get(
-            POLY_URL,
-            params={
-                "active": "true",
-                "closed": "false",
-                "archived": "false",
-                "order": "volumeNum",
-                "ascending": "false",
-                "limit": PAGE_SIZE,
-                "offset": offset
-            },
-            timeout=30
-        )
-
-        response.raise_for_status()
-
-        batch = response.json()
-
-        if not batch:
-            break
-
-        markets.extend(batch)
-
-        if len(batch) < PAGE_SIZE:
-            break
-
-    return [
-        market for market in markets
-        if market.get("active") and not market.get("closed")
-    ][:POLY_LIMIT]
-
-
-# --------------------------------
-# KALSHI PODACI
-# --------------------------------
-
-@st.cache_data(ttl=120)
-def get_kalshi():
-
+def request_games(url, params):
     response = requests.get(
-        KALSHI_URL,
-       params={
-              "status": "open",
-              "limit": KALSHI_LIMIT,
-              "mve_filter": "exclude"
-        },
-        timeout=40
+        url,
+        headers=HEADERS,
+        params=params,
+        timeout=30
     )
 
     response.raise_for_status()
-
     data = response.json()
 
-    markets = data.get("markets", [])
+    if data.get("errors"):
+        raise RuntimeError(str(data["errors"]))
 
-    unique = {}
-
-    for market in markets:
-
-        ticker = market.get("ticker")
-
-        if ticker:
-            unique[ticker] = market
-
-    return list(unique.values())[:KALSHI_LIMIT]
+    return data.get("response", [])
 
 
-# --------------------------------
-# USPOREDBA TRŽIŠTA
-# --------------------------------
-
-def find_matches(poly, kalshi, threshold):
+@st.cache_data(ttl=7200)
+def load_all_matches():
+    now = datetime.now(ZoneInfo(TIMEZONE))
+    start = now.date() - timedelta(days=7)
+    end = now.date()
 
     results = []
-    evaluated = 0
-    excluded_crosscategory = 0
+    errors = []
 
-    # Izbacujemo CROSSCATEGORY tržišta
-    filtered_kalshi = []
+    for sport, config in SPORTS.items():
+        try:
+            if sport == "Nogomet":
+                # Nogomet podržava dohvat cijelog razdoblja
+                records = request_games(
+                    config["url"],
+                    {
+                        "from": start.isoformat(),
+                        "to": end.isoformat(),
+                        "timezone": TIMEZONE
+                    }
+                )
+            else:
+                # Ostali API-ji dohvaćaju podatke po danu
+                records = []
 
-    for market in kalshi:
+                current_date = start
 
-        ticker = str(
-            market.get("ticker", "")
-        ).upper()
+                while current_date <= end:
+                    daily = request_games(
+                        config["url"],
+                        {
+                            "date": current_date.isoformat(),
+                            "timezone": TIMEZONE
+                        }
+                    )
 
-        if "CROSSCATEGORY" in ticker:
+                    records.extend(daily)
+                    current_date += timedelta(days=1)
 
-            excluded_crosscategory += 1
-            continue
-
-        filtered_kalshi.append(market)
-
-    # Indeks riječi za bržu pretragu
-    word_index = {}
-
-    for i, market in enumerate(filtered_kalshi):
-
-        title = market.get("title", "")
-        words = clean_words(title)
-
-        for word in words:
-
-            word_index.setdefault(
-                word, set()
-            ).add(i)
-
-    # Usporedba tržišta
-    for p in poly:
-
-        p_title = p.get("question", "")
-
-        if not p_title:
-            continue
-
-        p_words = clean_words(p_title)
-
-        if not p_words:
-            continue
-
-        candidate_counts = {}
-
-        for word in p_words:
-
-            for index in word_index.get(word, set()):
-
-                candidate_counts[index] = (
-                    candidate_counts.get(index, 0) + 1
+            for record in records:
+                match = normalize_match(
+                    record, sport, config
                 )
 
-        candidates = [
-            index
-            for index, count in candidate_counts.items()
-            if count >= 2
-        ]
+                if match:
+                    results.append(match)
 
-        best = []
+        except Exception as e:
+            errors.append(f"{sport}: {str(e)}")
 
-        for index in candidates:
+    # Uklanjanje duplikata
+    unique = {}
 
-            market = filtered_kalshi[index]
-            k_title = market.get("title", "")
-
-            evaluated += 1
-
-            score = similarity(
-                p_title,
-                k_title
-            )
-
-            if score >= threshold:
-
-                best.append(
-                    (score, market)
-                )
-
-        best.sort(
-            key=lambda item: item[0],
-            reverse=True
+    for match in results:
+        key = (
+            match["Sport"],
+            match["ID utakmice"]
         )
+        unique[key] = match
 
-        # Najviše tri rezultata po pitanju
-        for score, market in best[:3]:
-
-            slug = p.get("slug", "")
-
-            results.append({
-
-                "Sličnost (%)": round(
-                    score * 100, 1
-                ),
-
-                "Polymarket pitanje": p_title,
-
-                "Kalshi pitanje": market.get(
-                    "title", ""
-                ),
-
-                "Kalshi ticker": market.get(
-                    "ticker", ""
-                ),
-
-                "Polymarket link": (
-                    "https://polymarket.com/event/"
-                    + str(slug)
-                )
-            })
-
-    results.sort(
-        key=lambda item: item["Sličnost (%)"],
-        reverse=True
-    )
-
-    return (
-        results,
-        evaluated,
-        excluded_crosscategory
-    )
+    return list(unique.values()), errors
 
 
-# --------------------------------
+# -------------------------
 # SUČELJE
-# --------------------------------
+# -------------------------
 
-st.title(
-    "📊 Polymarket × Kalshi Arbitrage Scanner"
-)
+st.title("🏟️ Moj Delayed Games Scanner")
 
 st.caption(
-    "Javni podaci · Automatsko pronalaženje "
-    "sličnih tržišta · Read-only"
+    "Nogomet · Košarka · Hokej · NFL"
 )
 
 st.info(
-    "Scanner pronalazi potencijalno povezana tržišta. "
-    "Sličnost naslova nije dokaz identičnih pravila "
-    "ili izvršive arbitraže."
+    "Prikazuju se utakmice s posebnim statusom "
+    "prema API-Sports podacima. Obična neaktivnost "
+    "tržišta ne smatra se odgodom."
 )
 
-with st.sidebar:
-
-    st.header("Postavke")
-
-    threshold = st.slider(
-        "Minimalna sličnost",
-        min_value=10,
-        max_value=90,
-        value=25,
-        step=5
-    ) / 100
-
-    st.caption(
-        "Niži prag prikazuje više mogućih parova."
+if not API_KEY:
+    st.error(
+        "API ključ nije pronađen. "
+        "Provjeri Streamlit Secrets."
     )
+    st.stop()
 
-    st.divider()
+st.subheader("Razdoblje praćenja")
 
-    st.caption("Maksimalni uzorak:")
+now = datetime.now(ZoneInfo(TIMEZONE))
 
-    st.write("500 Polymarket tržišta")
-    st.write("1.000 Kalshi tržišta")
+col1, col2 = st.columns(2)
 
+col1.metric(
+    "Od",
+    (now.date() - timedelta(days=7)).strftime("%d.%m.%Y.")
+)
 
-# --------------------------------
-# POKRETANJE SKENERA
-# --------------------------------
+col2.metric(
+    "Do",
+    now.strftime("%d.%m.%Y.")
+)
 
-if st.button(
-    "🔄 Pokreni skeniranje",
-    type="primary"
-):
+st.caption(
+    "Podaci se automatski osvježavaju nakon isteka "
+    "predmemorije od 2 sata."
+)
 
-    try:
+if st.button("🔄 Učitaj utakmice", type="primary"):
+    with st.spinner("Provjeravam sportske API-je..."):
+        matches, errors = load_all_matches()
 
-        with st.spinner(
-            "Učitavam Polymarket i Kalshi tržišta..."
-        ):
-
-            poly = get_polymarket()
-            kalshi = get_kalshi()
+    if matches:
+        df = pd.DataFrame(matches)
 
         st.success(
-            f"Učitano: {len(poly)} Polymarket i "
-            f"{len(kalshi)} Kalshi tržišta."
+            f"Pronađeno je {len(df)} utakmica "
+            "s posebnim statusom."
         )
 
-        with st.spinner(
-            "Uspoređujem tržišta..."
-        ):
+        c1, c2, c3, c4 = st.columns(4)
 
-            (
-                matches,
-                evaluated,
-                excluded_crosscategory
-            ) = find_matches(
-                poly,
-                kalshi,
-                threshold
+        c1.metric(
+            "Ukupno",
+            len(df)
+        )
+
+        c2.metric(
+            "Odgođeno",
+            len(df[df["Status"] == "Odgođeno"])
+        )
+
+        c3.metric(
+            "Otkazano",
+            len(df[df["Status"] == "Otkazano"])
+        )
+
+        c4.metric(
+            "Prekinuto / ostalo",
+            len(df) - len(
+                df[df["Status"].isin(
+                    ["Odgođeno", "Otkazano"]
+                )]
             )
-
-        total = len(poly) * len(kalshi)
-
-        col1, col2, col3 = st.columns(3)
-
-        col1.metric(
-            "Polymarket",
-            len(poly)
         )
 
-        col2.metric(
-            "Kalshi",
-            len(kalshi)
+        st.subheader("Pronađene utakmice")
+
+        selected_sports = st.multiselect(
+            "Filtriraj sportove",
+            list(SPORTS.keys()),
+            default=list(SPORTS.keys())
         )
 
-        col3.metric(
-            "Moguće kombinacije",
-            total
+        selected_statuses = st.multiselect(
+            "Filtriraj statuse",
+            sorted(df["Status"].unique()),
+            default=sorted(df["Status"].unique())
         )
 
-        col4, col5 = st.columns(2)
+        filtered = df[
+            df["Sport"].isin(selected_sports)
+            & df["Status"].isin(selected_statuses)
+        ]
 
-        col4.metric(
-            "Analizirani kandidati",
-            evaluated
+        st.dataframe(
+            filtered,
+            use_container_width=True,
+            hide_index=True
         )
 
-        col5.metric(
-            "Izbačeni CROSSCATEGORY",
-            excluded_crosscategory
+        st.download_button(
+            "Preuzmi rezultate (CSV)",
+            filtered.to_csv(
+                index=False
+            ).encode("utf-8-sig"),
+            file_name="delayed_games.csv",
+            mime="text/csv"
         )
 
-        st.subheader(
-            "Potencijalno povezani parovi"
+    else:
+        st.warning(
+            "Trenutačno nema pronađenih utakmica "
+            "s navedenim statusima."
         )
 
-        if matches:
+    if errors:
+        st.warning("Neki izvori nisu odgovorili:")
 
-            df = pd.DataFrame(matches)
-
-            st.metric(
-                "Pronađeni parovi",
-                len(df)
-            )
-
-            st.dataframe(
-                df,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-
-                    "Polymarket link":
-                    st.column_config.LinkColumn(
-                        "Polymarket link"
-                    )
-                }
-            )
-
-            st.warning(
-                "Rezultati su samo kandidati. "
-                "Ručno provjeri kategoriju, sudionike, "
-                "rokove, ishode, pravila razrješenja, "
-                "likvidnost i cijene."
-            )
-
-        else:
-
-            st.warning(
-                "Nema parova iznad odabranog praga. "
-                "Pokušaj smanjiti minimalnu sličnost."
-            )
-
-    except requests.HTTPError as e:
-
-        status = (
-            e.response.status_code
-            if e.response is not None
-            else "nepoznat"
-        )
-
-        if status == 429:
-
-            st.error(
-                "Kalshi je vratio HTTP 429 "
-                "(Too Many Requests). "
-                "Dohvat je zaustavljen bez dodatnih pokušaja."
-            )
-
-        else:
-
-            st.error(
-                f"HTTP greška pri dohvaćanju podataka: {e}"
-            )
-
-    except requests.RequestException as e:
-
-        st.error(
-            f"Greška mrežne veze: {e}"
-        )
-
-    except Exception as e:
-
-        st.error(
-            f"Neočekivana greška: {e}"
-        )
+        for error in errors:
+            st.write("- " + error)
 
 else:
-
     st.write(
-        "Pritisni **Pokreni skeniranje** za dohvat "
-        "aktualnih javnih tržišta."
+        "Klikni **Učitaj utakmice** za početak skeniranja."
     )
+
+st.divider()
+
+st.caption(
+    "Izvor sportskih podataka: API-Sports. "
+    "Statusi ovise o dostupnosti i ažuriranju podataka "
+    "pojedinog natjecanja."
+)

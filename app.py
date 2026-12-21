@@ -6,7 +6,6 @@ import re
 import unicodedata
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-from difflib import SequenceMatcher
 
 st.set_page_config(
     page_title="Moj Delayed Games Scanner",
@@ -62,7 +61,8 @@ SPORTS = {
 STOPWORDS = {
     "will", "the", "and", "vs", "versus", "fc", "cf",
     "sc", "club", "team", "game", "match", "winner",
-    "win", "to", "be", "in", "on", "at", "of"
+    "win", "to", "be", "in", "on", "at", "of",
+    "de", "la", "el", "los", "real"
 }
 
 
@@ -72,6 +72,7 @@ def clean_words(value):
     value = "".join(
         c for c in value if not unicodedata.combining(c)
     )
+
     words = re.findall(r"[a-z0-9]+", value)
 
     return {
@@ -191,9 +192,7 @@ def load_all_matches():
                 )
 
             for record in records:
-                item = normalize_match(
-                    record, sport, config
-                )
+                item = normalize_match(record, sport, config)
 
                 if item:
                     results.append(item)
@@ -210,16 +209,157 @@ def load_all_matches():
     return list(unique.values()), errors
 
 
+def parse_market_datetime(value):
+    if not value:
+        return None
+
+    try:
+        if isinstance(value, (int, float)):
+            return datetime.fromtimestamp(
+                value, ZoneInfo("UTC")
+            )
+
+        value = str(value).replace("Z", "+00:00")
+        result = datetime.fromisoformat(value)
+
+        if result.tzinfo is None:
+            result = result.replace(tzinfo=ZoneInfo("UTC"))
+
+        return result
+
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def get_market_time(market, event=None, platform="Polymarket"):
+    event = event or {}
+
+    if platform == "Polymarket":
+        sports = market.get("sports", {})
+
+        if not isinstance(sports, dict):
+            sports = {}
+
+        value = (
+            market.get("gameStartTime")
+            or sports.get("gameStartTime")
+            or event.get("gameStartTime")
+        )
+    else:
+        value = None
+
+        for source in (market, event):
+            for key in (
+                "game_start_time",
+                "gameStartTime",
+                "scheduled_start_time",
+                "event_start_time",
+                "start_time"
+            ):
+                if source.get(key):
+                    value = source[key]
+                    break
+
+            if value:
+                break
+
+    return parse_market_datetime(value)
+
+
+def compare_market_date(match_time, market_time):
+    if not market_time:
+        return "Datum nije dostupan"
+
+    original = parse_market_datetime(match_time)
+
+    if not original:
+        return "Nije moguće provjeriti"
+
+    difference = abs(
+        (original - market_time).total_seconds()
+    ) / 3600
+
+    if difference <= 36:
+        return "Termin odgovara"
+
+    return f"Razlika {difference:.1f} h"
+
+
+def market_type(title, market=None):
+    market = market or {}
+    text = str(title or "").lower()
+
+    official_type = market.get("sportsMarketType")
+
+    if official_type:
+        return str(official_type)
+
+    if any(x in text for x in (
+        "over", "under", "total goals", "total points",
+        "total corners"
+    )):
+        return "Ukupno golova/poena"
+
+    if any(x in text for x in (
+        "spread", "handicap", "asian handicap"
+    )):
+        return "Hendikep"
+
+    if any(x in text for x in (
+        "win", "wins", "winner", "beat"
+    )):
+        return "Pobjednik"
+
+    return "Ostalo"
+
+
+def polymarket_status(market):
+    active = market.get("active")
+    closed = market.get("closed")
+    accepting = market.get("acceptingOrders")
+
+    if closed is True:
+        return "Zatvoreno"
+
+    if active is False:
+        return "Neaktivno"
+
+    if accepting is True:
+        return "Otvoreno za trgovanje"
+
+    if active is True:
+        return "Aktivno, narudžbe nisu otvorene"
+
+    return "Status nije dostupan"
+
+
+def kalshi_status(market, event):
+    status = str(
+        market.get("status")
+        or event.get("status")
+        or ""
+    ).lower()
+
+    labels = {
+        "open": "Otvoreno",
+        "active": "Otvoreno",
+        "closed": "Zatvoreno",
+        "settled": "Namireno",
+        "determined": "Određeno",
+        "finalized": "Finalizirano",
+        "unopened": "Još nije otvoreno"
+    }
+
+    return labels.get(status, status or "Status nije dostupan")
+
+
 @st.cache_data(ttl=900)
 def search_polymarket(home, away):
-    query = f"{home} {away}"
-
     response = requests.get(
         POLY_SEARCH,
         params={
-            "q": query,
-            "limit_per_type": 10,
-            "events_status": "active"
+            "q": f"{home} {away}",
+            "limit_per_type": 10
         },
         timeout=25
     )
@@ -234,26 +374,38 @@ def search_polymarket(home, away):
         event_slug = event.get("slug", "")
 
         for market in event.get("markets", []):
-            title = market.get("question", "")
-
+            title = market.get("question", "") or event_title
             combined = f"{event_title} {title}"
 
-            score = match_score(
-                home, away, combined
+            score = match_score(home, away, combined)
+
+            if score < 0.75:
+                continue
+
+            slug = event_slug or market.get("slug", "")
+
+            if not slug:
+                continue
+
+            game_time = get_market_time(
+                market, event, "Polymarket"
             )
 
-            if score >= 0.75:
-                results.append({
-                    "title": title or event_title,
-                    "score": score,
-                    "url": (
-                        "https://polymarket.com/event/"
-                        + event_slug
-                    )
-                })
+            results.append({
+                "Platforma": "Polymarket",
+                "Tržište": title,
+                "Vrsta": market_type(title, market),
+                "Stanje": polymarket_status(market),
+                "Termin tržišta": (
+                    game_time.isoformat()
+                    if game_time else ""
+                ),
+                "Podudaranje": round(score * 100),
+                "Link": f"https://polymarket.com/event/{slug}"
+            })
 
     results.sort(
-        key=lambda x: x["score"],
+        key=lambda x: x["Podudaranje"],
         reverse=True
     )
 
@@ -262,13 +414,10 @@ def search_polymarket(home, away):
 
 @st.cache_data(ttl=900)
 def search_kalshi(home, away):
-    query = f"{home} {away}"
-
     response = requests.get(
         KALSHI_SEARCH,
         params={
-            "query": query,
-            "status": "open",
+            "query": f"{home} {away}",
             "page_size": 10
         },
         timeout=25
@@ -278,8 +427,6 @@ def search_kalshi(home, away):
     data = response.json()
 
     results = []
-
-    # Kalshi vraća događaje u current_page.
     events = data.get("current_page", [])
 
     for event in events:
@@ -289,45 +436,47 @@ def search_kalshi(home, away):
         )
 
         for market in event.get("markets", []):
-            market_title = (
+            title = (
                 market.get("title")
                 or market.get("yes_subtitle")
                 or market.get("yes_sub_title")
                 or ""
             )
 
-            combined = f"{event_title} {market_title}"
+            combined = f"{event_title} {title}"
+            score = match_score(home, away, combined)
 
-            score = match_score(
-                home, away, combined
+            if score < 0.75:
+                continue
+
+            event_ticker = event.get("event_ticker", "")
+            series = event.get("series_ticker", "")
+
+            if not event_ticker or not series:
+                continue
+
+            game_time = get_market_time(
+                market, event, "Kalshi"
             )
 
-            if score >= 0.75:
-                ticker = market.get("ticker", "")
-                event_ticker = event.get(
-                    "event_ticker", ""
+            results.append({
+                "Platforma": "Kalshi",
+                "Tržište": title or event_title,
+                "Vrsta": market_type(title, market),
+                "Stanje": kalshi_status(market, event),
+                "Termin tržišta": (
+                    game_time.isoformat()
+                    if game_time else ""
+                ),
+                "Podudaranje": round(score * 100),
+                "Link": (
+                    "https://kalshi.com/markets/"
+                    + series + "/" + event_ticker
                 )
-                series = event.get(
-                    "series_ticker", ""
-                )
-
-                url = ""
-
-                if series and event_ticker:
-                    url = (
-                        "https://kalshi.com/markets/"
-                        + series + "/" + event_ticker
-                    )
-
-                results.append({
-                    "title": market_title or event_title,
-                    "score": score,
-                    "ticker": ticker,
-                    "url": url
-                })
+            })
 
     results.sort(
-        key=lambda x: x["score"],
+        key=lambda x: x["Podudaranje"],
         reverse=True
     )
 
@@ -338,60 +487,59 @@ def scan_markets(matches):
     results = []
     errors = []
 
-    # Ograničenje broja utakmica po jednom pokretanju
     selected = matches[:50]
 
-    for index, match in enumerate(selected):
+    for match in selected:
         home = match["Domaćin"]
         away = match["Gost"]
+        match_time = match["Termin"]
 
-        row = {
-            "Sport": match["Sport"],
-            "Utakmica": match["Utakmica"],
-            "Status": match["Status"],
-            "Termin": match["Termin"],
-            "Polymarket": "Nije pronađeno",
-            "Polymarket link": "",
-            "Kalshi": "Nije pronađeno",
-            "Kalshi link": "",
-            "Pouzdanost": ""
-        }
+        searches = [
+            ("Polymarket", search_polymarket),
+            ("Kalshi", search_kalshi)
+        ]
 
-        try:
-            poly = search_polymarket(home, away)
+        for platform, search_function in searches:
+            try:
+                candidates = search_function(home, away)
 
-            if poly:
-                row["Polymarket"] = poly[0]["title"]
-                row["Polymarket link"] = poly[0]["url"]
+                if not candidates:
+                    results.append({
+                        "Sport": match["Sport"],
+                        "Utakmica": match["Utakmica"],
+                        "Status utakmice": match["Status"],
+                        "Termin utakmice": match_time,
+                        "Platforma": platform,
+                        "Tržište": "Nije pronađeno",
+                        "Vrsta": "",
+                        "Stanje": "",
+                        "Termin tržišta": "",
+                        "Provjera termina": "",
+                        "Podudaranje": "",
+                        "Link": ""
+                    })
+                    continue
 
-        except Exception as e:
-            errors.append(
-                f"Polymarket – {match['Utakmica']}: {e}"
-            )
+                for candidate in candidates:
+                    market_time = parse_market_datetime(
+                        candidate["Termin tržišta"]
+                    )
 
-        try:
-            kalshi = search_kalshi(home, away)
+                    results.append({
+                        "Sport": match["Sport"],
+                        "Utakmica": match["Utakmica"],
+                        "Status utakmice": match["Status"],
+                        "Termin utakmice": match_time,
+                        **candidate,
+                        "Provjera termina": compare_market_date(
+                            match_time, market_time
+                        )
+                    })
 
-            if kalshi:
-                row["Kalshi"] = kalshi[0]["title"]
-                row["Kalshi link"] = kalshi[0]["url"]
-
-        except Exception as e:
-            errors.append(
-                f"Kalshi – {match['Utakmica']}: {e}"
-            )
-
-        found = (
-            row["Polymarket"] != "Nije pronađeno"
-            or row["Kalshi"] != "Nije pronađeno"
-        )
-
-        row["Pouzdanost"] = (
-            "Kandidat – provjeriti"
-            if found else "Nema rezultata"
-        )
-
-        results.append(row)
+            except Exception as e:
+                errors.append(
+                    f"{platform} – {match['Utakmica']}: {e}"
+                )
 
     return results, errors
 
@@ -402,9 +550,7 @@ def scan_markets(matches):
 
 st.title("🏟️ Moj Delayed Games Scanner")
 
-st.caption(
-    "Nogomet · Košarka · Hokej · NFL"
-)
+st.caption("Nogomet · Košarka · Hokej · NFL")
 
 st.info(
     "Pronalazimo utakmice sa statusom odgode, "
@@ -443,6 +589,7 @@ if st.button(
     st.session_state["sport_errors"] = errors
     st.session_state.pop("market_results", None)
 
+
 matches = st.session_state.get("matches", [])
 
 if matches:
@@ -455,10 +602,12 @@ if matches:
     c1, c2, c3 = st.columns(3)
 
     c1.metric("Ukupno", len(df))
+
     c2.metric(
         "Odgođeno",
         len(df[df["Status"] == "Odgođeno"])
     )
+
     c3.metric(
         "Otkazano",
         len(df[df["Status"] == "Otkazano"])
@@ -486,12 +635,11 @@ if matches:
 
     st.caption(
         "Pretraga obuhvaća najviše 50 utakmica po pokretanju. "
-        "Rezultati su kandidati, a ne potvrda identičnih tržišta."
+        "Prikazani rezultati su kandidati, a ne potvrda "
+        "identičnih tržišta."
     )
 
-    if st.button(
-        "🔎 Pronađi tržišta na obje platforme"
-    ):
+    if st.button("🔎 Pronađi tržišta na obje platforme"):
         with st.spinner(
             "Pretražujem Polymarket i Kalshi..."
         ):
@@ -502,15 +650,13 @@ if matches:
             st.session_state["market_results"] = results
             st.session_state["market_errors"] = search_errors
 
-    market_results = st.session_state.get(
-        "market_results"
-    )
+    market_results = st.session_state.get("market_results")
 
-    if market_results:
+    if market_results is not None:
         market_df = pd.DataFrame(market_results)
 
         st.metric(
-            "Provjerenih utakmica",
+            "Prikazanih rezultata",
             len(market_df)
         )
 
@@ -519,11 +665,8 @@ if matches:
             use_container_width=True,
             hide_index=True,
             column_config={
-                "Polymarket link": st.column_config.LinkColumn(
-                    "Polymarket"
-                ),
-                "Kalshi link": st.column_config.LinkColumn(
-                    "Kalshi"
+                "Link": st.column_config.LinkColumn(
+                    "Otvori tržište"
                 )
             }
         )
@@ -563,5 +706,5 @@ st.divider()
 st.caption(
     "Sportski podaci: API-Sports. "
     "Tržišta: Polymarket Gamma i javna Kalshi pretraga. "
-    "Sve je read-only."
+    "Sve je read-only. Rezultate treba ručno provjeriti."
 )
